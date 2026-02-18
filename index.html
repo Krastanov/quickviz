@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Julia Package Benchmark Explorer</title>
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+      background: #f4f4f6;
+      color: #1a1a1a;
+      padding: 28px 36px;
+    }
+
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin-bottom: 20px;
+      color: #111;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+
+    .controls label {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: #444;
+    }
+
+    select {
+      padding: 6px 10px;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      font-size: 0.88rem;
+      background: #fff;
+      cursor: pointer;
+      min-width: 200px;
+    }
+
+    #legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding: 10px 14px;
+      background: #fff;
+      border-radius: 8px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+      margin-bottom: 18px;
+      font-size: 0.8rem;
+      color: #444;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .legend-swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    #charts {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .chart-card {
+      background: #fff;
+      border-radius: 8px;
+      padding: 16px 16px 10px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+    }
+
+    .chart-card h2 {
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: #555;
+      margin-bottom: 6px;
+    }
+
+    /* Axis styling via CSS so SVG stays clean */
+    .axis text          { font-size: 0.68rem; fill: #888; }
+    .axis .domain       { stroke: #ddd; }
+    .axis .tick line    { stroke: #ddd; }
+    .grid .tick line    { stroke: #f0f0f0; }
+    .grid .domain       { display: none; }
+
+    .dot {
+      cursor: crosshair;
+    }
+    .dot:hover {
+      stroke: #000;
+      stroke-width: 1.2px;
+    }
+
+    #tooltip {
+      position: fixed;
+      background: rgba(20, 20, 20, 0.88);
+      color: #fff;
+      padding: 9px 13px;
+      border-radius: 6px;
+      font-size: 0.76rem;
+      line-height: 1.7;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.12s;
+      z-index: 9999;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+
+<h1>Julia Package Benchmark Explorer</h1>
+
+<div class="controls">
+  <label for="pkg-select">Package:</label>
+  <select id="pkg-select"></select>
+</div>
+
+<div id="legend"></div>
+<div id="charts"></div>
+<div id="tooltip"></div>
+
+<script>
+  // ── Layout constants ────────────────────────────────────────────────────────
+  const M  = { top: 18, right: 28, bottom: 48, left: 72 };
+  const CW = Math.min(900, window.innerWidth - 96);
+  const CH = 200;
+  const W  = CW - M.left - M.right;
+  const H  = CH - M.top  - M.bottom;
+
+  const METRICS = [
+    { key: "precompile_time", label: "Precompile Time (s)" },
+    { key: "loading_time",    label: "Loading Time (s)"    },
+    { key: "task_time",       label: "Task Time (s)"       },
+  ];
+
+  const parseDate = d3.timeParse("%Y-%m-%d");
+  const fmtDate   = d3.timeFormat("%Y-%m-%d");
+  const fmtAxis   = d3.timeFormat("%b %-d");   // e.g. "Jul 24"
+
+  const tooltip = d3.select("#tooltip");
+
+  // ── Load & parse ────────────────────────────────────────────────────────────
+  d3.csv("ttfx_snippets_data.csv").then(raw => {
+    const data = raw.map(d => ({
+      package_name:    d.package_name,
+      task_name:       d.task_name,
+      date:            parseDate(d.date),
+      julia_version:   d.julia_version,
+      package_version: d.package_version,
+      precompile_time: +d.precompile_time,
+      loading_time:    +d.loading_time,
+      task_time:       +d.task_time,
+    }));
+
+    const packages    = [...new Set(data.map(d => d.package_name))].sort();
+    const allVersions = [...new Set(data.map(d => d.julia_version))].sort();
+    const color       = d3.scaleOrdinal(d3.schemeTableau10).domain(allVersions);
+
+    // ── Package selector ──────────────────────────────────────────────────────
+    const select = d3.select("#pkg-select");
+    select.selectAll("option")
+      .data(packages).enter()
+      .append("option")
+        .attr("value", d => d)
+        .text(d => d);
+
+    // ── Create chart cards (once) ─────────────────────────────────────────────
+    METRICS.forEach(m => {
+      const card = d3.select("#charts").append("div").attr("class", "chart-card");
+      card.append("h2").text(m.label);
+      card.append("svg")
+        .attr("id", "svg-" + m.key)
+        .attr("width",  CW)
+        .attr("height", CH);
+    });
+
+    // ── Legend ────────────────────────────────────────────────────────────────
+    function updateLegend(pkg) {
+      const versions = [...new Set(
+        data.filter(d => d.package_name === pkg).map(d => d.julia_version)
+      )].sort();
+
+      const legend = d3.select("#legend").html("");
+      legend.append("span")
+        .style("color", "#888")
+        .style("font-size", "0.78rem")
+        .style("align-self", "center")
+        .text("Julia version:");
+
+      versions.forEach(v => {
+        const item = legend.append("div").attr("class", "legend-item");
+        item.append("div")
+          .attr("class", "legend-swatch")
+          .style("background", color(v));
+        item.append("span").text(v);
+      });
+    }
+
+    // ── Render all plots for a package ────────────────────────────────────────
+    function render(pkg) {
+      updateLegend(pkg);
+      const rows = data.filter(d => d.package_name === pkg);
+
+      METRICS.forEach(m => {
+        const svg = d3.select("#svg-" + m.key);
+        svg.selectAll("*").remove();
+
+        const g = svg.append("g").attr("transform", `translate(${M.left},${M.top})`);
+
+        // X scale (time)
+        const [d0, d1] = d3.extent(rows, d => d.date);
+        const xPad = Math.max((+d1 - +d0) * 0.04, 86_400_000); // ≥ 1 day
+        const x = d3.scaleTime()
+          .domain([new Date(+d0 - xPad), new Date(+d1 + xPad)])
+          .range([0, W]);
+
+        // Y scale (seconds, zero-based)
+        const y = d3.scaleLinear()
+          .domain([0, d3.max(rows, d => d[m.key])])
+          .range([H, 0])
+          .nice();
+
+        // Grid lines
+        g.append("g").attr("class", "grid")
+          .call(d3.axisLeft(y).tickSize(-W).tickFormat(""));
+
+        // X axis
+        g.append("g").attr("class", "axis")
+          .attr("transform", `translate(0,${H})`)
+          .call(d3.axisBottom(x)
+            .ticks(Math.min(7, rows.length))
+            .tickFormat(fmtAxis));
+
+        // Y axis
+        g.append("g").attr("class", "axis")
+          .call(d3.axisLeft(y).ticks(5));
+
+        // Y axis label
+        g.append("text")
+          .attr("transform", "rotate(-90)")
+          .attr("x", -H / 2).attr("y", -58)
+          .attr("text-anchor", "middle")
+          .attr("font-size", "0.68rem")
+          .attr("fill", "#aaa")
+          .text("seconds");
+
+        // Data points
+        g.selectAll("circle")
+          .data(rows)
+          .join("circle")
+            .attr("class", "dot")
+            .attr("cx", d => x(d.date))
+            .attr("cy", d => y(d[m.key]))
+            .attr("r", 4.5)
+            .attr("fill", d => color(d.julia_version))
+            .attr("opacity", 0.75)
+          .on("mousemove", (event, d) => {
+            tooltip
+              .style("opacity", 1)
+              .style("left", (event.clientX + 15) + "px")
+              .style("top",  (event.clientY - 42) + "px")
+              .html(
+                `<strong>${d.task_name}</strong><br>` +
+                `Date: ${fmtDate(d.date)}<br>` +
+                `Julia ${d.julia_version} &nbsp;·&nbsp; pkg ${d.package_version}<br>` +
+                `${m.label}: <strong>${d[m.key].toFixed(4)} s</strong>`
+              );
+          })
+          .on("mouseleave", () => tooltip.style("opacity", 0));
+      });
+    }
+
+    // ── Wire up selector & initial render ─────────────────────────────────────
+    select.on("change", function () { render(this.value); });
+    render(packages[0]);
+  });
+</script>
+</body>
+</html>
